@@ -3,7 +3,7 @@
 Status: governed local package
 Owner: alps-unity-cli maintainers
 Review cadence: per-release
-Reviewed: 2026-11-13 for release 0.10.10
+Reviewed: 2026-12-16 for release 0.10.11
 
 ## Scope
 

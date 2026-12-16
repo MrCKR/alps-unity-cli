@@ -1,8 +1,8 @@
 {
   "schemaVersion": 1,
   "packageName": "com.alpsckr.unitycli",
-  "packageVersion": "0.10.10",
-  "sourceHash": "49bd14bc086d4674c0a074e6bc1af295a908476645dafcfe9eabe6cb3a72bdda",
+  "packageVersion": "0.10.11",
+  "sourceHash": "f968968490b0c7dc089fc34651e8a0f0a5ba28fc57ef9eb5db76710a1842d1f5",
   "files": [
     {
       "path": "Editor/AssemblyInfo.cs",
@@ -2757,7 +2757,7 @@
     {
       "path": "package.json",
       "size": 269,
-      "sha256": "8d20266c515b07f2e3c9812d30c5f64703bf176b8b281a58f9af491b572f5172"
+      "sha256": "1a51d42c3f01bfac4ff5d4f16f84a9aae6a2ff4018e0037736ffd99f32078583"
     }
   ]
 }
