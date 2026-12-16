@@ -17,7 +17,7 @@ import { rootAdmissionFingerprint, type DiscoveryProvenance, type RootAdmissionL
 import { readBridgeStartBlockerDiagnostics } from "./start-diagnostics.js";
 import type { BridgeFlags, BridgeRequest, BridgeResponse, BridgeRuntime } from "./types.js";
 
-export const EDITOR_STATE_OBSERVATION_BUDGET_MS = 10_000;
+export const EDITOR_STATE_OBSERVATION_BUDGET_MS = 15_000;
 export const EDITOR_STATE_BRIDGE_PROBE_BUDGET_MS = 3_500;
 const DEFAULT_EXECUTION_TIMEOUT_MS = 60_000;
 const REGISTRY_POLL_INTERVAL_MS = 100;
@@ -361,7 +361,7 @@ export class SessionSupervisor {
     const timeoutMs = normalizeTimeoutMs(template.timeoutMs, mode);
     // caller 已冻结业务 deadline 时，未显式提供更短 timeout 不得被 Supervisor 默认预算再次截断。
     const absoluteDeadlineMs = mode === "observeNow"
-      ? Math.min(template.observationAbsoluteDeadlineMs ?? startedAtMs + timeoutMs, startedAtMs + EDITOR_STATE_OBSERVATION_BUDGET_MS)
+      ? template.observationAbsoluteDeadlineMs ?? startedAtMs + timeoutMs
       : template.absoluteDeadlineMs !== undefined && template.timeoutMs === undefined
         ? template.absoluteDeadlineMs
         : Math.min(template.absoluteDeadlineMs ?? Number.POSITIVE_INFINITY, startedAtMs + timeoutMs);

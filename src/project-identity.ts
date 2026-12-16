@@ -179,6 +179,28 @@ function projectIdentityFromNative(inputPath: string, native: NativeCanonicalPro
   };
 }
 
+/** 解析来自共享 C# helper 的原始 JSON 对象；同步、异步与内联批量路径共享同一解析逻辑。 */
+function parseNativeCanonicalProjectPathResult(raw: Record<string, unknown>): NativeCanonicalProjectPathResult {
+  return {
+    success: raw.Success === true,
+    canonicalizationVersion: Number(raw.CanonicalizationVersion),
+    canonicalProjectPath: typeof raw.CanonicalProjectPath === "string" ? raw.CanonicalProjectPath : undefined,
+    displayProjectPath: typeof raw.DisplayProjectPath === "string" ? raw.DisplayProjectPath : undefined,
+    identityHash: typeof raw.IdentityHash === "string" ? raw.IdentityHash : undefined,
+    instanceId: typeof raw.InstanceId === "string" ? raw.InstanceId : undefined,
+    errorCode: typeof raw.ErrorCode === "string" ? raw.ErrorCode as ProjectIdentityErrorCode : undefined,
+    errorMessage: typeof raw.ErrorMessage === "string" ? raw.ErrorMessage : undefined,
+  };
+}
+
+/** 验证内联单次 PowerShell 进程返回的原生规范化结果，校验通过后写入进程内缓存。 */
+export function verifyAndCacheNativeCanonicalProjectPath(inputPath: string, raw: Record<string, unknown>): ProjectIdentity {
+  const native = parseNativeCanonicalProjectPathResult(raw);
+  const identity = projectIdentityFromNative(inputPath, native);
+  nativeResultCache.set(resolve(inputPath), native);
+  return identity;
+}
+
 /** 调用与 Unity Bridge 共用的纯 Win32 C# helper。 */
 function resolveNativeCanonicalProjectPath(inputPath: string): NativeCanonicalProjectPathResult {
   const cacheKey = resolve(inputPath);
@@ -223,16 +245,7 @@ function resolveNativeCanonicalProjectPath(inputPath: string): NativeCanonicalPr
   try {
     const line = execution.stdout.split(/\r?\n/).map((value) => value.trim()).filter(Boolean).at(-1);
     const raw = JSON.parse(line ?? "{}") as Record<string, unknown>;
-    const result: NativeCanonicalProjectPathResult = {
-      success: raw.Success === true,
-      canonicalizationVersion: Number(raw.CanonicalizationVersion),
-      canonicalProjectPath: typeof raw.CanonicalProjectPath === "string" ? raw.CanonicalProjectPath : undefined,
-      displayProjectPath: typeof raw.DisplayProjectPath === "string" ? raw.DisplayProjectPath : undefined,
-      identityHash: typeof raw.IdentityHash === "string" ? raw.IdentityHash : undefined,
-      instanceId: typeof raw.InstanceId === "string" ? raw.InstanceId : undefined,
-      errorCode: typeof raw.ErrorCode === "string" ? raw.ErrorCode as ProjectIdentityErrorCode : undefined,
-      errorMessage: typeof raw.ErrorMessage === "string" ? raw.ErrorMessage : undefined,
-    };
+    const result = parseNativeCanonicalProjectPathResult(raw);
     nativeResultCache.set(cacheKey, result);
     return result;
   } catch (error) {
@@ -290,15 +303,7 @@ function resolveNativeCanonicalProjectPathAsync(inputPath: string, options: Cano
       try {
         const line = stdout.split(/\r?\n/).map((value) => value.trim()).filter(Boolean).at(-1);
         const raw = JSON.parse(line ?? "{}") as Record<string, unknown>;
-        const result: NativeCanonicalProjectPathResult = {
-          success: raw.Success === true, canonicalizationVersion: Number(raw.CanonicalizationVersion),
-          canonicalProjectPath: typeof raw.CanonicalProjectPath === "string" ? raw.CanonicalProjectPath : undefined,
-          displayProjectPath: typeof raw.DisplayProjectPath === "string" ? raw.DisplayProjectPath : undefined,
-          identityHash: typeof raw.IdentityHash === "string" ? raw.IdentityHash : undefined,
-          instanceId: typeof raw.InstanceId === "string" ? raw.InstanceId : undefined,
-          errorCode: typeof raw.ErrorCode === "string" ? raw.ErrorCode as ProjectIdentityErrorCode : undefined,
-          errorMessage: typeof raw.ErrorMessage === "string" ? raw.ErrorMessage : undefined,
-        };
+        const result = parseNativeCanonicalProjectPathResult(raw);
         if (result.success) nativeResultCache.set(resolve(inputPath), result);
         finish(result);
       } catch (error) {
@@ -309,7 +314,7 @@ function resolveNativeCanonicalProjectPathAsync(inputPath: string, options: Cano
 }
 
 /** 定位 npm package 中随 Bridge 一起发布的共享 helper 源码。 */
-function canonicalHelperSourcePath(): string {
+export function canonicalHelperSourcePath(): string {
   const candidates = [
     fileURLToPath(new URL("../unitypkg/Editor/Infrastructure/UnityCliCanonicalProjectPath.cs", import.meta.url)),
     resolve(process.cwd(), "unitypkg", "Editor", "Infrastructure", "UnityCliCanonicalProjectPath.cs"),

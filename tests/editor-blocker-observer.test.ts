@@ -107,3 +107,26 @@ for (const hasProjectPath of [true, false]) {
     assert.match(dialog?.dialogId ?? "", /^dialog_/);
   });
 }
+
+test("observer preserves timeout evidenceReason when window probe or session verification times out", async () => {
+  const session = { processId: 101, processStartedAt };
+  const probeTimeoutObserver = new EditorBlockerObserver({
+    now: () => 1_000,
+    inspect: async () => ({ verification: "verified", processIds: [101], processClaims: [session] }),
+    probe: async () => ({ supported: true, outcome: "unproven", windows: [], reason: "timeout" }),
+  });
+  const probeTimeout = await probeTimeoutObserver.observe(identity, 2_000, session);
+  assert.equal(probeTimeout.outcome, "unproven");
+  assert.equal(probeTimeout.evidenceReason, "timeout");
+
+  let now = 1_000;
+  const verifyTimeoutObserver = new EditorBlockerObserver({
+    now: () => now,
+    inspect: async () => ({ verification: "verified", processIds: [] }),
+    verifySession: async () => { now = 2_000; return "unverifiable"; },
+    probe: async () => { throw new Error("timed out verification must not probe UI"); },
+  });
+  const verifyTimeout = await verifyTimeoutObserver.observe(identity, 2_000, session);
+  assert.equal(verifyTimeout.outcome, "unproven");
+  assert.equal(verifyTimeout.evidenceReason, "timeout");
+});

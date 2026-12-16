@@ -1,14 +1,14 @@
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { defaultDataDir } from "./platform.js";
 import type { CliResult } from "./types.js";
 import { failure, success } from "./output.js";
 import { stripBom } from "./util.js";
 import { getBoolean } from "./args.js";
 import { stringFlag } from "./bridge/args.js";
-import { findUnityProjectProcesses } from "./unity-project-processes.js";
+import { findUnityProjectProcesses, parseWindowsCommandLine } from "./unity-project-processes.js";
 import { withPowerShellUtf8Output } from "./powershell-transport.js";
 import {
   CANONICALIZATION_VERSION,
@@ -285,7 +285,7 @@ export class InstanceRegistryError extends Error {
 
 const healthCache = new Map<string, { checkedAt: number; identity: HealthIdentity }>();
 const PROJECT_PROCESS_CLAIM_TIMEOUT_MS = 10_000;
-const PROCESS_OBSERVATION_TIMEOUT_MS = 3_000;
+const PROCESS_OBSERVATION_TIMEOUT_MS = 10_000;
 
 /** 清空仅成功 health identity 的短缓存；失败探测从不缓存。 */
 export function clearInstanceHealthCache(): void {
@@ -683,36 +683,31 @@ export function reduceObservationRegistryRecord(record: InstanceRegistryV3, obse
  * fallback 前重新证明 registry claim 对应原 PID/start 的 Unity.exe。
  * 命令行存在 -projectPath 时必须匹配 canonical identity；正式 Hub/普通启动可以不携带该参数。
  */
-export async function verifyRegistrySessionProcess(identity: RegistryIdentity, session: Pick<RegistrySession, "processId" | "processStartedAt" | "target" | "executablePath">, timeoutMs = 900): Promise<SessionProcessVerification> {
+export async function verifyRegistrySessionProcess(identity: RegistryIdentity, session: Pick<RegistrySession, "processId" | "processStartedAt" | "target" | "executablePath">, timeoutMs = 10_000): Promise<SessionProcessVerification> {
   if (process.platform !== "win32" || timeoutMs < 1) return "unverifiable";
   const startedAt = Date.now();
   const command = [
     "$ErrorActionPreference = 'Stop'",
-    "Add-Type -TypeDefinition @'",
-    "using System; using System.Runtime.InteropServices;",
-    "public static class UnityCliArgv { [DllImport(\"shell32.dll\", CharSet=CharSet.Unicode)] public static extern IntPtr CommandLineToArgvW(string commandLine, out int argc); [DllImport(\"kernel32.dll\")] public static extern IntPtr LocalFree(IntPtr value); public static string[] Parse(string commandLine) { int argc; var memory=CommandLineToArgvW(commandLine,out argc); if(memory==IntPtr.Zero) return null; try { var result=new string[argc]; for(var i=0;i<argc;i++) result[i]=Marshal.PtrToStringUni(Marshal.ReadIntPtr(memory,i*IntPtr.Size)); return result; } finally { LocalFree(memory); } } }",
-    "'@",
     "$p = Get-CimInstance Win32_Process -Filter \"ProcessId=$env:UNITY_CLI_PROCESS_ID\" -ErrorAction Stop",
     "if ($null -eq $p) { @{ state='dead' } | ConvertTo-Json -Compress; exit }",
-    "$args = [UnityCliArgv]::Parse($p.CommandLine)",
-    "@{ state='alive'; processStartedAt=([System.Diagnostics.Process]::GetProcessById([int]$p.ProcessId).StartTime.ToUniversalTime().ToString('O')); executablePath=$p.ExecutablePath; argv=@($args) } | ConvertTo-Json -Compress -Depth 4",
+    "@{ state='alive'; processStartedAt=([System.Diagnostics.Process]::GetProcessById([int]$p.ProcessId).StartTime.ToUniversalTime().ToString('O')); executablePath=$p.ExecutablePath; commandLine=$p.CommandLine } | ConvertTo-Json -Compress -Depth 4",
   ].join("\n");
   const execution = await runPowerShellAsync(command, { UNITY_CLI_PROCESS_ID: String(session.processId) }, timeoutMs);
   if (execution.status !== 0 || execution.error) return "unverifiable";
   try {
     const raw = JSON.parse(execution.stdout.trim()) as Record<string, unknown>;
     if (raw.state === "dead") return "dead";
-    if (raw.state !== "alive" || typeof raw.processStartedAt !== "string" || typeof raw.executablePath !== "string" || !Array.isArray(raw.argv)) return "unverifiable";
+    if (raw.state !== "alive" || typeof raw.processStartedAt !== "string" || typeof raw.executablePath !== "string" || typeof raw.commandLine !== "string") return "unverifiable";
     if (Date.parse(raw.processStartedAt) !== Date.parse(session.processStartedAt)) return "unverifiable";
     if (session.target === "runtime") {
       if (!session.executablePath) return "unverifiable";
       return resolve(raw.executablePath).toLowerCase() === resolve(session.executablePath).toLowerCase() ? "verified" : "unverifiable";
     }
     if (basename(raw.executablePath).toLowerCase() !== "unity.exe") return "unverifiable";
-    const argv = raw.argv.every((value) => typeof value === "string") ? raw.argv as string[] : undefined;
-    const index = argv?.findIndex((value) => value.toLowerCase() === "-projectpath") ?? -1;
+    const argv = parseWindowsCommandLine(raw.commandLine);
+    const index = argv.findIndex((value) => value.toLowerCase() === "-projectpath");
     if (index < 0) return "verified";
-    if (!argv?.[index + 1]) return "unverifiable";
+    if (!argv[index + 1]) return "unverifiable";
     const remainingMs = Math.max(0, timeoutMs - (Date.now() - startedAt));
     if (remainingMs <= 0) return "unverifiable";
     return (await resolveProjectIdentityAsync(argv[index + 1], { timeoutMs: remainingMs })).instanceId === identity.instanceId ? "verified" : "unverifiable";
@@ -960,13 +955,14 @@ export async function obsoleteLocalStatePaths(dataDir: string): Promise<string[]
   return existing;
 }
 
-async function readRegistryRecords(dataDir: string): Promise<RegistryRecordCollection> {
-  const names = await readCanonicalRegistryNames(dataDir);
+async function readRegistryRecords(dataDir: string, deadlineMs?: number): Promise<RegistryRecordCollection> {
+  const names = await readCanonicalRegistryNames(dataDir, deadlineMs);
   const records: InstanceRegistryV3[] = [];
   let invalidRecordCount = 0;
   for (const name of names) {
+    if (deadlineMs !== undefined && Date.now() >= deadlineMs) break;
     try {
-      const parsed = await readRegistrySnapshot(join(instancesDir(dataDir), name), true);
+      const parsed = await readRegistrySnapshot(join(instancesDir(dataDir), name), true, deadlineMs);
       if (`${parsed.identity.instanceId}.json` !== name) throw new Error("Registry filename does not match its canonical instanceId.");
       records.push(parsed);
     } catch {
@@ -978,7 +974,7 @@ async function readRegistryRecords(dataDir: string): Promise<RegistryRecordColle
 }
 
 /** 原子replace期间正式文件名可能短暂不可见；只重读目录，不读取或选择固定.tmp。 */
-async function readCanonicalRegistryNames(dataDir: string): Promise<string[]> {
+async function readCanonicalRegistryNames(dataDir: string, deadlineMs?: number): Promise<string[]> {
   const directory = instancesDir(dataDir);
   for (let attempt = 0; ; attempt += 1) {
     let names: string[];
@@ -991,8 +987,12 @@ async function readCanonicalRegistryNames(dataDir: string): Promise<string[]> {
     const canonical = names
       .filter((entry) => entry.endsWith(".json") && INSTANCE_ID_PATTERN.test(entry.slice(0, -".json".length)))
       .sort();
-    if (canonical.length > 0 || attempt >= REGISTRY_READ_RETRY_DELAYS_MS.length) return canonical;
-    await new Promise((complete) => setTimeout(complete, REGISTRY_READ_RETRY_DELAYS_MS[attempt]));
+    if (canonical.length > 0 || attempt >= REGISTRY_READ_RETRY_DELAYS_MS.length || (deadlineMs !== undefined && Date.now() >= deadlineMs)) return canonical;
+    const delayMs = deadlineMs === undefined
+      ? REGISTRY_READ_RETRY_DELAYS_MS[attempt]
+      : Math.min(REGISTRY_READ_RETRY_DELAYS_MS[attempt], Math.max(0, deadlineMs - Date.now()));
+    if (delayMs <= 0) return canonical;
+    await new Promise((complete) => setTimeout(complete, delayMs));
   }
 }
 
@@ -1156,9 +1156,9 @@ export async function probeProcessObservations(processIds: number[], timeoutMs =
     "}",
     "@($items) | ConvertTo-Json -Compress -Depth 3",
   ].join("\n");
-  const execution = runPowerShell(command, { UNITY_CLI_PROCESS_IDS: JSON.stringify(ids) }, Math.max(1, timeoutMs));
+  const execution = await runPowerShellAsync(command, { UNITY_CLI_PROCESS_IDS: JSON.stringify(ids) }, Math.max(1, timeoutMs));
   if (execution.status !== 0 || execution.error) {
-    const reason = classifyIdentityEvidenceFailure(`${execution.stderr ?? ""} ${execution.error?.message ?? ""}`, execution.signal === "SIGTERM" || (execution.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT");
+    const reason = classifyIdentityEvidenceFailure(`${execution.stderr ?? ""} ${execution.error?.message ?? ""}`, execution.timedOut);
     return new Map(ids.map((processId) => [processId, { processId, state: "unverifiable" as const, reason }]));
   }
   try {
@@ -1338,8 +1338,8 @@ function lifecycleIsTransitioning(lifecycle: RegistryLifecycle): boolean {
  * 公开选择名：项目名；同名实例按 canonicalProjectPath 稳定排序追加 -2、-3，且不占用其它实例的字面名。
  * 名称在全部已登记实例上计算，且结果内部唯一；instanceId 不参与对外选择。
  */
-export function instanceNames(instances: readonly UnityInstance[]): Map<string, string> {
-  const buckets = new Map<string, UnityInstance[]>();
+export function instanceNames(instances: readonly Pick<UnityInstance, "instanceId" | "canonicalProjectPath" | "projectName">[]): Map<string, string> {
+  const buckets = new Map<string, Array<Pick<UnityInstance, "instanceId" | "canonicalProjectPath" | "projectName">>>();
   for (const instance of instances) {
     const base = instance.projectName?.trim() || instance.instanceId;
     const bucket = buckets.get(base);
@@ -1369,12 +1369,18 @@ export function instanceNames(instances: readonly UnityInstance[]): Map<string, 
   return names;
 }
 
-/** 按公开选择名解析；注册表不可用时返回 undefined，由后续路径分支给出自己的错误。 */
-async function resolveInstanceNameSelector(selector: string, dataDir: string): Promise<ProjectIdentity | undefined> {
+/** 按公开选择名解析；只读取 registry 元数据计算稳定名称，不触发全量进程探针或 /health 请求。 */
+async function resolveInstanceNameSelector(selector: string, dataDir: string, observationDeadlineMs?: number): Promise<ProjectIdentity | undefined> {
   if (INSTANCE_ID_PATTERN.test(selector)) return undefined;
-  const instances = await readInstances(dataDir, Date.now(), "all");
-  const names = instanceNames(instances);
-  const match = instances.find((instance) => names.get(instance.instanceId) === selector);
+  const { records } = await readRegistryRecords(dataDir, observationDeadlineMs);
+  const candidates = records.map((record) => ({
+    instanceId: record.identity.instanceId,
+    canonicalProjectPath: record.identity.canonicalProjectPath,
+    displayProjectPath: record.identity.displayProjectPath,
+    projectName: projectNameFromPath(record.identity.displayProjectPath),
+  }));
+  const names = instanceNames(candidates);
+  const match = candidates.find((candidate) => names.get(candidate.instanceId) === selector);
   return match
     ? projectIdentityFromRegistry({
       instanceId: match.instanceId,
@@ -1390,7 +1396,7 @@ async function resolveSelectorIdentity(selector: string, dataDir: string, observ
   const alias = store.aliases.find((binding) => binding.alias === selector);
   if (alias) return { identity: projectIdentityFromBinding(alias), matchedBy: "alias" };
   // 路径形状的选择器不读注册表：公开名称不含路径分隔符，额外读取只会给每次调用增加延迟。
-  const byName = looksLikePath(selector) ? undefined : await resolveInstanceNameSelector(selector, dataDir);
+  const byName = looksLikePath(selector) ? undefined : await resolveInstanceNameSelector(selector, dataDir, observationDeadlineMs);
   if (byName) return { identity: byName, matchedBy: "name" };
   if (INSTANCE_ID_PATTERN.test(selector)) {
     // instanceId 已决定固定文件名；observation有截止时间时可等待启动中的writer首次发布。
@@ -1563,21 +1569,8 @@ function snapshotIsTransitioning(snapshot: Record<string, unknown>): boolean {
     && (playMode as Record<string, unknown>).value === "transitioning";
 }
 
-function runPowerShell(command: string, env: Record<string, string>, timeoutMs: number) {
-  const executable = process.env.SystemRoot
-    ? resolve(process.env.SystemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
-    : "powershell.exe";
-  return spawnSync(executable, ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(withPowerShellUtf8Output(command), "utf16le").toString("base64")], {
-    encoding: "utf8",
-    windowsHide: true,
-    timeout: timeoutMs,
-    maxBuffer: 4 * 1024 * 1024,
-    env: { ...process.env, ...env },
-  });
-}
-
-/** fallback 校验不得阻塞 Node event loop；超时后终止子进程并 fail closed。 */
-function runPowerShellAsync(command: string, env: Record<string, string>, timeoutMs: number): Promise<{ status: number | null; error?: Error; stdout: string }> {
+/** 异步执行 PowerShell 探针，避免阻塞 Node event loop；超时后终止子进程并保留 stderr 与超时标记。 */
+function runPowerShellAsync(command: string, env: Record<string, string>, timeoutMs: number): Promise<{ status: number | null; error?: Error; stdout: string; stderr: string; timedOut: boolean }> {
   const executable = process.env.SystemRoot
     ? resolve(process.env.SystemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
     : "powershell.exe";
@@ -1587,19 +1580,21 @@ function runPowerShellAsync(command: string, env: Record<string, string>, timeou
       env: { ...process.env, ...env },
     });
     let stdout = "";
+    let stderr = "";
     let settled = false;
     const timeout = setTimeout(() => {
       child.kill();
-      finish({ status: null, error: new Error("PowerShell probe timed out."), stdout });
+      finish({ status: null, error: new Error("PowerShell probe timed out."), stdout, stderr, timedOut: true });
     }, Math.max(1, timeoutMs));
-    const finish = (result: { status: number | null; error?: Error; stdout: string }) => {
+    const finish = (result: { status: number | null; error?: Error; stdout: string; stderr: string; timedOut: boolean }) => {
       if (settled) return;
       settled = true;
       clearTimeout(timeout);
       complete(result);
     };
     child.stdout.on("data", (chunk: Buffer | string) => { stdout += chunk.toString(); });
-    child.once("error", (error) => finish({ status: null, error, stdout }));
-    child.once("close", (status) => finish({ status, stdout }));
+    child.stderr.on("data", (chunk: Buffer | string) => { stderr += chunk.toString(); });
+    child.once("error", (error) => finish({ status: null, error, stdout, stderr, timedOut: false }));
+    child.once("close", (status) => finish({ status, stdout, stderr, timedOut: false }));
   });
 }

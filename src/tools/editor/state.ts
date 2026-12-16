@@ -49,12 +49,12 @@ export interface EditorStateResult {
 
 const STATE_FIELDS = ["compile", "import", "build", "playMode", "prefabStage", "activeScene", "runtime"] as const;
 const FRESH_SNAPSHOT_MS = 10_000;
-// Windows冷启动需在同一上限内完成Bridge、PID/start和canonical project三重证明。
-const OBSERVATION_BUDGET_MS = 4_000;
-// Bridge子调用只能消费前半段预算；modal时必须给独立process/UI observer留下原deadline内的证明窗口。
-const BLOCKER_OBSERVATION_RESERVE_MS = 2_000;
+// Windows 默认单次观察预算需覆盖 PID/start、Bridge 与必要时的独立进程/UI 证明；显式 --timeout-ms 可覆盖该默认上限。
+const OBSERVATION_BUDGET_MS = 15_000;
+// Bridge 探测最多让出后半段预算给独立 process/UI observer，且按剩余预算的一半封顶以避免前置耗时直接饿死 Bridge。
+const BLOCKER_OBSERVATION_RESERVE_MS = 6_000;
 const SENSITIVE_KEYS = new Set(["endpoint", "endpointurl", "bridgeendpoint", "bridgeendpointurl", "bridgeurl", "port", "actualport", "preferredport", "listenerid", "listenergeneration", "generation", "commandline"]);
-type EditorStateReadContext = Pick<ToolContext, "requestId" | "flags" | "dataDir" | "bridgeExecute"> & Partial<Pick<ToolContext, "absoluteDeadlineMs">>;
+type EditorStateReadContext = Pick<ToolContext, "requestId" | "flags" | "dataDir" | "bridgeExecute"> & Partial<Pick<ToolContext, "absoluteDeadlineMs" | "execution">>;
 interface EditorStateReadDependencies {
   selectObservation?: typeof selectObservationInstanceForFlags;
   verifySession?: typeof verifyRegistrySessionProcess;
@@ -76,12 +76,15 @@ export default defineTool<EditorStateRequest, EditorStateResult>({
   async execute(_request, context) { return readEditorState(context); },
 });
 
-/** 聚合路径完全只读，总预算固定；任一 snapshot 只可单独作为状态字段来源。 */
+/** 聚合路径完全只读，严格受单次绝对 deadline 约束；任一 snapshot 只可单独作为状态字段来源。 */
 export async function readEditorState(context: EditorStateReadContext, dependencies: EditorStateReadDependencies = {}): Promise<EditorStateResult> {
   const startedAt = Date.now();
   const selectObservation = dependencies.selectObservation ?? selectObservationInstanceForFlags;
   const observer = dependencies.observer ?? new EditorBlockerObserver();
-  const observationDeadlineMs = Math.min(startedAt + OBSERVATION_BUDGET_MS, context.absoluteDeadlineMs ?? Number.POSITIVE_INFINITY);
+  const explicitTimeoutMs = context.execution?.timeoutMs;
+  const observationDeadlineMs = explicitTimeoutMs !== undefined
+    ? (context.absoluteDeadlineMs ?? startedAt + Math.max(1, explicitTimeoutMs))
+    : Math.min(startedAt + OBSERVATION_BUDGET_MS, context.absoluteDeadlineMs ?? Number.POSITIVE_INFINITY);
   if (!context.dataDir) throw new StructuredToolError("E_INSTANCE_NOT_FOUND", "UnityCLI data directory is required to resolve the selected Editor instance.", ["Pass --instance <name|alias|projectPath> or run from a Unity project directory."]);
   let selection: InstanceSelection;
   let instance: UnityInstance;
@@ -108,19 +111,15 @@ export async function readEditorState(context: EditorStateReadContext, dependenc
 
   const fallbackBudgetMs = remaining(observationDeadlineMs);
   if (fallbackBudgetMs <= 0) return makeResult(instance, session, "unresponsive", undefined, [], [], false);
-  // 正常Bridge成功路径不访问Windows UI；失败后才证明process和modal。
+  // 正常Bridge成功路径不访问Windows UI，也不预先拉起仅fallback使用的session进程校验子进程。
   // bridgeExecute是隔离测试transport，生产CLI不提供；测试必须复用已通过selector的同一Registry session identity。
-  const verificationPromise = dependencies.verifySession
-    ? dependencies.verifySession(identityOf(instance), session, fallbackBudgetMs)
-    : context.bridgeExecute
-      ? Promise.resolve("verified" as const)
-      : verifyRegistrySessionProcess(identityOf(instance), session, fallbackBudgetMs);
   const processClaimsPromise = dependencies.inspectClaims
     ? dependencies.inspectClaims(identityOf(instance), fallbackBudgetMs)
     : context.bridgeExecute
       ? Promise.resolve({ verification: "verified" as const, processIds: [session.processId], processClaims: [{ processId: session.processId, processStartedAt: session.processStartedAt }] })
       : inspectProjectProcessClaims(identityOf(instance), fallbackBudgetMs);
-  const bridgeDeadlineMs = Math.max(Date.now(), observationDeadlineMs - BLOCKER_OBSERVATION_RESERVE_MS);
+  const blockerReserveMs = Math.min(BLOCKER_OBSERVATION_RESERVE_MS, Math.floor(fallbackBudgetMs / 2));
+  const bridgeDeadlineMs = Math.max(Date.now(), observationDeadlineMs - blockerReserveMs);
   const bridge = await probeBridge(context, bridgeDeadlineMs, session, selection);
   if (bridge && isLiveSnapshot(bridge.snapshot)) {
     const processClaims = await processClaimsPromise;
@@ -131,7 +130,7 @@ export async function readEditorState(context: EditorStateReadContext, dependenc
     return makeResult(inspected, session, observedStatus(bridge.snapshot, progress, blockers), bridge.snapshot, progress, blockers, true);
   }
 
-  const [verification, processClaims] = await Promise.all([verificationPromise, processClaimsPromise]);
+  const processClaims = await processClaimsPromise;
   const inspected = applyProjectProcessClaimInspection(instance, processClaims);
   if (inspected.status === "conflict") return makeResult(inspected, undefined, "conflict", undefined, [], sanitizeEditorBlockers(inspected.blockers), false);
   if (inspected.status === "unverifiable") {
@@ -142,7 +141,20 @@ export async function readEditorState(context: EditorStateReadContext, dependenc
     if (independent.outcome === "offline") return makeResult(inspected, undefined, "offline", undefined, [], [], false);
     return makeResult(inspected, undefined, "unverifiable", undefined, [], [], false, independent.evidenceReason);
   }
-  const observed = await observeVerifiedRegistrySession(identityOf(instance), session, observationDeadlineMs, verification, processClaims, observer);
+  const verificationBudgetMs = remaining(observationDeadlineMs);
+  const verification: SessionProcessVerification = dependencies.verifySession
+    ? await dependencies.verifySession(identityOf(instance), session, verificationBudgetMs)
+    : context.bridgeExecute || processClaimsMatchEditorSession(session, processClaims)
+      ? "verified"
+      : await verifyRegistrySessionProcess(identityOf(instance), session, verificationBudgetMs);
+  const observed = await observeVerifiedRegistrySession(
+    identityOf(instance),
+    session,
+    observationDeadlineMs,
+    verification,
+    processClaims,
+    dependencies.observer,
+  );
   if (observed.outcome === "conflict") return makeResult(inspected, undefined, "conflict", undefined, [], [], false);
   if (observed.outcome === "offline") return makeResult(inspected, undefined, "offline", undefined, [], [], false);
   if (observed.outcome === "unproven") return makeResult(inspected, undefined, "unverifiable", undefined, [], [], false, observed.evidenceReason);
@@ -181,17 +193,36 @@ export async function observeVerifiedRegistrySession(
   deadlineMs: number,
   verification: SessionProcessVerification,
   processClaims: ProjectProcessClaimInspection,
-  observer: Pick<EditorBlockerObserver, "observe"> = new EditorBlockerObserver({ inspect: async () => processClaims }),
+  observer: Pick<EditorBlockerObserver, "observe"> = new EditorBlockerObserver({
+    inspect: async () => processClaims,
+    verifySession: async () => verification,
+  }),
 ): Promise<EditorBlockerObservation> {
   if (verification === "dead") return { outcome: "offline", blockers: [] };
-  if (verification !== "verified" || processClaims.verification !== "verified") return { outcome: "unproven", blockers: [], reason: "process-claims-unverifiable" };
+  if (verification !== "verified" || processClaims.verification !== "verified") {
+    const evidenceReason: IdentityEvidenceReason =
+      processClaims.verification !== "verified" && processClaims.reason
+        ? processClaims.reason
+        : Date.now() >= deadlineMs
+          ? "timeout"
+          : "unavailable";
+    return { outcome: "unproven", blockers: [], reason: "process-claims-unverifiable", evidenceReason };
+  }
   if (processClaims.processIds.length > 0) {
     if (processClaims.processIds.length !== 1) return { outcome: "conflict", blockers: [], reason: "multiple-process-claims" };
-    if (processClaims.processIds[0] !== session.processId) return { outcome: "unproven", blockers: [], reason: "session-process-mismatch" };
+    if (processClaims.processIds[0] !== session.processId) return { outcome: "unproven", blockers: [], reason: "session-process-mismatch", evidenceReason: "mismatch" };
     const claim = processClaims.processClaims?.find((item) => item.processId === session.processId);
-    if (!claim || Date.parse(claim.processStartedAt) !== Date.parse(session.processStartedAt)) return { outcome: "unproven", blockers: [], reason: "session-process-mismatch" };
+    if (!claim || Date.parse(claim.processStartedAt) !== Date.parse(session.processStartedAt)) return { outcome: "unproven", blockers: [], reason: "session-process-mismatch", evidenceReason: "mismatch" };
   }
   return observer.observe(identity, deadlineMs, session);
+}
+
+/** 命令行扫描已唯一正向证明同 PID、同启动时刻且规范路径匹配的 Unity.exe 时，无需再重复启动一次 CIM 进程校验。 */
+function processClaimsMatchEditorSession(session: RegistrySession, processClaims: ProjectProcessClaimInspection): boolean {
+  if (session.target !== "editor" || processClaims.verification !== "verified" || processClaims.processIds.length !== 1) return false;
+  if (processClaims.processIds[0] !== session.processId) return false;
+  const claim = processClaims.processClaims?.find((item) => item.processId === session.processId);
+  return !!claim && Date.parse(claim.processStartedAt) === Date.parse(session.processStartedAt);
 }
 
 /** Bridge observation inherits this read's one absolute deadline; it never restarts a remaining budget. */

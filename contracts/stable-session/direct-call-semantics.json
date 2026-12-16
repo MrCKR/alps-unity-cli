@@ -55,7 +55,7 @@
       "mode": "observeNow",
       "completion": "one immediate read-only registry, Bridge and Windows observation in the exact admission-independent observation lane",
       "privateBridgeCommand": "internal.editor.state.snapshot only; mutation=false; target=editor; rootAdmission absent",
-      "budgetMs": 4000,
+      "budgetMs": 15000,
       "bridgeProbeBudgetMs": 3500,
       "transitionPolicy": "never wait for state change",
       "journal": false

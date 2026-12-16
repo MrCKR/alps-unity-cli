@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
-import { instanceNames, type UnityInstance } from "../src/instances.js";
+import { instanceNames, selectObservationInstanceForFlags, type UnityInstance } from "../src/instances.js";
+import { createUnityProject, makeRegistry, registryIdentity, writeRegistry } from "./helpers/instance-registry-v3.js";
 
 /** 构造只包含名称解析所需字段的实例记录。 */
 function instance(canonicalProjectPath: string): UnityInstance {
@@ -71,4 +75,28 @@ test("offline records still consume their name so hidden instances cannot shift 
   const withOffline = instanceNames([active, offline]);
   assert.equal(withOffline.get(active.instanceId), "Project");
   assert.equal(withOffline.get(offline.instanceId), "Project-2");
+});
+
+test("selectObservationInstanceForFlags resolves a public name from registry metadata without probing unrelated sessions", async () => {
+  const root = await mkdtemp(join(tmpdir(), "unity-cli-name-selector-"));
+  const alphaProject = join(root, "Alpha");
+  const betaProject = join(root, "Beta");
+  const dataDir = join(root, "data");
+  await Promise.all([createUnityProject(alphaProject), createUnityProject(betaProject)]);
+  const alphaIdentity = registryIdentity(alphaProject);
+  const betaIdentity = registryIdentity(betaProject);
+  await Promise.all([
+    writeRegistry(dataDir, makeRegistry(alphaIdentity, [])),
+    writeRegistry(dataDir, makeRegistry(betaIdentity, [])),
+  ]);
+  try {
+    const startedAt = Date.now();
+    const selected = await selectObservationInstanceForFlags({ instance: "Alpha" }, dataDir, 5_000);
+    assert.equal(selected.matchedBy, "name");
+    assert.equal(selected.instance.instanceId, alphaIdentity.instanceId);
+    assert.equal(selected.instance.status, "offline");
+    assert.ok(Date.now() - startedAt < 1_000, "name lookup with zero live sessions must not spawn PowerShell probes");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });

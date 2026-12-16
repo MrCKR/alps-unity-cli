@@ -17,10 +17,11 @@ test("editor.state is the sole hybrid observation owner with bounded fallback", 
   const source = await readFile(sourcePath, "utf8");
   assert.match(source, /selectObservationInstanceForFlags/);
   assert.match(source, /verifyRegistrySessionProcess/);
-  assert.match(source, /OBSERVATION_BUDGET_MS = 4_000/);
-  assert.match(source, /BLOCKER_OBSERVATION_RESERVE_MS = 2_000/);
-  assert.match(source, /observationDeadlineMs = Math\.min\(startedAt \+ OBSERVATION_BUDGET_MS, context\.absoluteDeadlineMs/);
-  assert.match(source, /bridgeDeadlineMs = Math\.max\(Date\.now\(\), observationDeadlineMs - BLOCKER_OBSERVATION_RESERVE_MS\)/);
+  assert.match(source, /OBSERVATION_BUDGET_MS = 15_000/);
+  assert.match(source, /BLOCKER_OBSERVATION_RESERVE_MS = 6_000/);
+  assert.match(source, /explicitTimeoutMs !== undefined[\s\S]*context\.absoluteDeadlineMs[\s\S]*Math\.min\(startedAt \+ OBSERVATION_BUDGET_MS, context\.absoluteDeadlineMs/);
+  assert.match(source, /blockerReserveMs = Math\.min\(BLOCKER_OBSERVATION_RESERVE_MS, Math\.floor\(fallbackBudgetMs \/ 2\)\)/);
+  assert.match(source, /bridgeDeadlineMs = Math\.max\(Date\.now\(\), observationDeadlineMs - blockerReserveMs\)/);
   assert.match(source, /if \(instance\.status === "conflict"\) return makeResult\(instance, undefined, "conflict"/);
   assert.doesNotMatch(source, /instance\.status === "unverifiable"\) return makeResult/);
   assert.match(source, /const selectObservation = dependencies\.selectObservation \?\? selectObservationInstanceForFlags/);
@@ -32,10 +33,9 @@ test("editor.state is the sole hybrid observation owner with bounded fallback", 
   assert.match(source, /\{ instance: selection\.instance\.instanceId \}/);
   assert.doesNotMatch(source, /Promise\.race/);
   assert.match(source, /parseSnapshot\(data\.snapshot \?\? data, session\)/);
-  assert.match(source, /verificationPromise = dependencies\.verifySession[\s\S]*context\.bridgeExecute[\s\S]*verifyRegistrySessionProcess/);
   assert.match(source, /processClaimsPromise = dependencies\.inspectClaims[\s\S]*context\.bridgeExecute[\s\S]*inspectProjectProcessClaims[\s\S]*probeBridge/);
   assert.match(source, /if \(bridge && isLiveSnapshot\(bridge\.snapshot\)\)[\s\S]*processClaims = await processClaimsPromise/);
-  assert.match(source, /Promise\.all\(\[verificationPromise, processClaimsPromise\]\)[\s\S]*observeVerifiedRegistrySession/);
+  assert.match(source, /processClaimsMatchEditorSession[\s\S]*verifyRegistrySessionProcess[\s\S]*observeVerifiedRegistrySession/);
   assert.doesNotMatch(source, /probeWindowsEditorState/);
   assert.match(source, /verification !== "verified" \|\| processClaims\.verification !== "verified"[\s\S]*processClaims\.processIds\.length !== 1[\s\S]*session-process-mismatch[\s\S]*observer\.observe/);
   assert.match(source, /applyProjectProcessClaimInspection[\s\S]*inspected\.status === "conflict"/);
@@ -331,10 +331,10 @@ test("readEditorState uses one live bounded bridge observation and sanitizes sen
     });
     assert.equal(direct.observation.freshness, "live");
     assert.equal(direct.status, "blocked");
-    assert.ok(Date.now() - startedAt <= 4_100);
+    assert.ok(Date.now() - startedAt <= 15_100);
     assert.equal(observationDeadlines.length, 1);
     assert.ok(observationDeadlines[0] >= startedAt);
-    assert.ok(observationDeadlines[0] <= startedAt + 2_050);
+    assert.ok(observationDeadlines[0] <= startedAt + 9_050);
     assert.doesNotMatch(JSON.stringify(direct), /secret|bridgeEndpoint/i);
   } finally {
     await rm(fixture.root, { recursive: true, force: true });
@@ -547,6 +547,96 @@ test("editor.state attributes an unverifiable read to its failing evidence sourc
     });
     assert.equal(ready.status, "ready");
     assert.equal(ready.observation.reason, null);
+  } finally {
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test("readEditorState honors explicit --timeout-ms above default budget and avoids eager verifySession on live Bridge", async () => {
+  const fixture = await stateFixture();
+  const instance = reduceObservationRegistryRecord(makeRegistry(fixture.identity, [{ ...fixture.session, lifecycle: "ready" }]), new Map([[fixture.session.processId, {
+    processId: fixture.session.processId, state: "alive" as const,
+    processStartedAt: fixture.session.processStartedAt, executablePath: process.execPath,
+  }]]));
+  try {
+    const startedAt = Date.now();
+    const observedBudgets: { select?: number; claims?: number } = {};
+    let verifyCalls = 0;
+    const result = await readEditorState({
+      requestId: "state-explicit-timeout",
+      flags: { instance: fixture.project, "timeout-ms": "30000" },
+      dataDir: fixture.dataDir,
+      execution: { timeoutMs: 30_000 },
+      absoluteDeadlineMs: startedAt + 30_000,
+      bridgeExecute: async (payload) => ({
+        ok: true,
+        requestId: payload.requestId,
+        data: { snapshot: snapshot(fixture.session), progress: [], blockers: [] },
+      }),
+    }, {
+      selectObservation: async (_flags, _dataDir, remainingMs) => {
+        observedBudgets.select = remainingMs;
+        return { instance, matchedBy: "projectPath" };
+      },
+      inspectClaims: async (_identity, timeoutMs) => {
+        observedBudgets.claims = timeoutMs;
+        return {
+          verification: "verified",
+          processIds: [fixture.session.processId],
+          processClaims: [{ processId: fixture.session.processId, processStartedAt: fixture.session.processStartedAt }],
+        };
+      },
+      verifySession: async () => {
+        verifyCalls += 1;
+        return "verified";
+      },
+    });
+    assert.equal(result.status, "ready");
+    assert.equal(result.observation.freshness, "live");
+    assert.ok((observedBudgets.select ?? 0) > 25_000, `explicit --timeout-ms must not be clamped to default budget, got ${observedBudgets.select}`);
+    assert.ok((observedBudgets.claims ?? 0) > 25_000, `process claims must inherit explicit budget, got ${observedBudgets.claims}`);
+    assert.equal(verifyCalls, 0, "live Bridge success must not spawn verifySession");
+
+    // 紧预算下 adaptive reserve 必须给 Bridge 保留探测窗口，不因固定 2s 预留而跳过 Bridge。
+    let shortBridgePosts = 0;
+    const shortStart = Date.now();
+    const shortResult = await readEditorState({
+      requestId: "state-short-timeout",
+      flags: { instance: fixture.project, "timeout-ms": "1200" },
+      dataDir: fixture.dataDir,
+      execution: { timeoutMs: 1_200 },
+      absoluteDeadlineMs: shortStart + 1_200,
+      bridgeExecute: async (payload) => {
+        shortBridgePosts += 1;
+        return { ok: true, requestId: payload.requestId, data: { snapshot: snapshot(fixture.session), progress: [], blockers: [] } };
+      },
+    }, {
+      selectObservation: async () => ({ instance, matchedBy: "projectPath" }),
+      inspectClaims: async () => ({
+        verification: "verified",
+        processIds: [fixture.session.processId],
+        processClaims: [{ processId: fixture.session.processId, processStartedAt: fixture.session.processStartedAt }],
+      }),
+    });
+    assert.equal(shortBridgePosts, 1);
+    assert.equal(shortResult.status, "ready");
+  } finally {
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test("observeVerifiedRegistrySession preserves timeout evidenceReason when process scan or verification times out", async () => {
+  const fixture = await stateFixture();
+  try {
+    const timedOutClaims: ProjectProcessClaimInspection = { verification: "unverifiable", reason: "timeout", processIds: [] };
+    const fromClaims = await observeVerifiedRegistrySession(fixture.identity, fixture.session, Date.now() + 5_000, "verified", timedOutClaims);
+    assert.equal(fromClaims.outcome, "unproven");
+    assert.equal(fromClaims.evidenceReason, "timeout");
+
+    const verifiedClaims: ProjectProcessClaimInspection = { verification: "verified", processIds: [] };
+    const fromExpiredVerify = await observeVerifiedRegistrySession(fixture.identity, fixture.session, Date.now() - 1, "unverifiable", verifiedClaims);
+    assert.equal(fromExpiredVerify.outcome, "unproven");
+    assert.equal(fromExpiredVerify.evidenceReason, "timeout");
   } finally {
     await rm(fixture.root, { recursive: true, force: true });
   }

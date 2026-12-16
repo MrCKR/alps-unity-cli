@@ -142,7 +142,7 @@ export class EditorBlockerObserver {
       if (verificationBudget < 1) return { outcome: "unproven", blockers: [], reason: "deadline", evidenceReason: "timeout" };
       const verification = await this.dependencies.verifySession(identity, session, verificationBudget);
       if (verification === "dead") return { outcome: "offline", blockers: [] };
-      if (verification !== "verified") return { outcome: "unproven", blockers: [], reason: "session-process-unverifiable", evidenceReason: "unavailable" };
+      if (verification !== "verified") return { outcome: "unproven", blockers: [], reason: "session-process-unverifiable", evidenceReason: this.dependencies.now() >= deadlineMs ? "timeout" : "unavailable" };
       claim = session;
     } else {
       if (claims.processIds.length !== 1) return { outcome: "conflict", blockers: [], reason: "multiple-process-claims" };
@@ -155,7 +155,7 @@ export class EditorBlockerObserver {
     const processId = claim.processId;
     const probeBudget = deadlineMs - this.dependencies.now();
     if (probeBudget < 1) return { outcome: "unproven", blockers: [], reason: "deadline", evidenceReason: "timeout" };
-    const probe = await this.dependencies.probe(processId, probeBudget); if (probe.outcome === "unsupported") return { outcome: "unsupported", blockers: [], processId, processStartedAt: claim.processStartedAt }; if (probe.outcome === "unproven") return { outcome: "unproven", blockers: [], processId, processStartedAt: claim.processStartedAt, evidenceReason: "unavailable", ...(probe.reason ? { reason: probe.reason } : {}) };
+    const probe = await this.dependencies.probe(processId, probeBudget); if (probe.outcome === "unsupported") return { outcome: "unsupported", blockers: [], processId, processStartedAt: claim.processStartedAt }; if (probe.outcome === "unproven") return { outcome: "unproven", blockers: [], processId, processStartedAt: claim.processStartedAt, evidenceReason: probe.reason === "timeout" ? "timeout" : "unavailable", ...(probe.reason ? { reason: probe.reason } : {}) };
     const blockers = probe.outcome === "observed-blocked" ? windowBlockers(probe.windows, processId, claim.processStartedAt) : [];
     return { outcome: blockers.length > 0 ? "observed-blocked" : "observed-empty", blockers, processId, processStartedAt: claim.processStartedAt };
   }

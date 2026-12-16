@@ -25,7 +25,7 @@ export interface WindowsEditorStateOptions { platform?: NodeJS.Platform | string
 /** 仅枚举指定 Unity PID 的顶层与 owned Windows，不发送任何窗口消息。 */
 export async function probeWindowsEditorState(processId: number, options: WindowsEditorStateOptions = {}): Promise<WindowsEditorStateProbe> {
   if ((options.platform ?? currentPlatform()) !== "win32" || !Number.isInteger(processId) || processId < 1) return { supported: false, outcome: "unsupported", windows: [] };
-  const execution = await runPowerShell(buildWindowsEditorStateScript(processId), Math.max(1, options.timeoutMs ?? 300));
+  const execution = await runPowerShell(buildWindowsEditorStateScript(processId), Math.max(1, options.timeoutMs ?? 5_000));
   if (execution.reason) return { supported: true, outcome: "unproven", windows: [], reason: execution.reason };
   return parseWindowsEditorStateOutput(execution.stdout);
 }

@@ -71,7 +71,7 @@ test("direct-call semantics 固定 immutable request、单 generation read 与 o
   assert.match(semantics.admission.exactObservationRule, /without business admission acquire\/revoke/);
   assert.equal(semantics.contextRead.ordinary.journal, false);
   assert.match(semantics.contextRead.ordinary.completion, /one validated listener generation/);
-  assert.equal(semantics.contextRead["editor.state"].budgetMs, 4000);
+  assert.equal(semantics.contextRead["editor.state"].budgetMs, 15000);
   assert.equal(semantics.contextRead["editor.state"].bridgeProbeBudgetMs, 3500);
   assert.equal(semantics.contextRead["editor.state"].journal, false);
   assert.match(semantics.contextRead["editor.state"].privateBridgeCommand, /internal\.editor\.state\.snapshot only/);

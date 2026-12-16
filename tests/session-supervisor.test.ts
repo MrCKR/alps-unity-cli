@@ -696,7 +696,7 @@ test("observeNow binds and posts once during a transitioning session without wai
     sleep: async () => { sleeps += 1; },
     select: async () => selection("transitioning", 1),
     selectObservation: async (_flags, _dataDir, remainingMs) => {
-      assert.equal(remainingMs, 10_000);
+      assert.equal(remainingMs, 15_000);
       return selection("transitioning", 1);
     },
     post: async (_binding, request, remainingMs) => {
@@ -738,6 +738,36 @@ test("observeNow freezes the caller absolute deadline after selector time is con
     observationAbsoluteDeadlineMs: 50_500,
   });
   assert.equal(result.ok, true);
+});
+
+test("observeNow honors an explicit caller observationAbsoluteDeadlineMs above default observation budget", async () => {
+  const now = 50_000;
+  let capturedSelectorBudget = 0;
+  let capturedDeadlineUtc = "";
+  const supervisor = new SessionSupervisor({ instance: INSTANCE_ID }, { dataDir: "test" }, {
+    now: () => now,
+    sleep: async () => undefined,
+    selectObservation: async (_flags, _dataDir, remainingMs) => {
+      capturedSelectorBudget = remainingMs;
+      return selection("ready", 1);
+    },
+    post: async (_binding, request, remainingMs) => {
+      capturedDeadlineUtc = request.payload.execution.absoluteDeadlineUtc;
+      assert.equal(remainingMs, 3_500);
+      return { response: { ok: true, requestId: request.payload.requestId, data: {} }, attestation: attestation(1) };
+    },
+  });
+
+  const result = await supervisor.observeNow({
+    requestId: "req_observe_explicit_deadline",
+    command: "internal.editor.state.snapshot",
+    input: {},
+    mutation: false,
+    observationAbsoluteDeadlineMs: now + 30_000,
+  });
+  assert.equal(result.ok, true);
+  assert.equal(capturedSelectorBudget, 30_000);
+  assert.equal(capturedDeadlineUtc, new Date(now + 30_000).toISOString());
 });
 
 test("observeNow preserves an already-consumed supplied budget and does not POST after expiry", async () => {
